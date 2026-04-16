@@ -9,31 +9,51 @@ const morgan = require("morgan");
 const winston = require("winston");
 const path = require("path");
 const useragent = require("useragent");
+const fs = require("fs");
 require("dotenv").config();
+
 const connectDB = require("./config/db");
 const router = require("./routes");
-const paymentRouter = require("./routes/vnpay");
 
 const app = express();
-app.set("trust proxy", true);
 
-// =======================
-// 1. CORS chuẩn cho React
-// =======================
-const allowedOrigin = [
-  "https://domanhhung.id.vn",
-  "https://api.domanhhung.id.vn",
-];
-const vnpayDomain = "https://sandbox.vnpayment.vn"; // Thêm domain VNPay
+/* =======================
+   ENV
+======================= */
+const NODE_ENV = process.env.NODE_ENV || "development";
+const PORT = process.env.PORT || 8080;
 
+/* =======================
+   TRUST PROXY (PROD ONLY)
+======================= */
+if (NODE_ENV === "production") {
+  app.set("trust proxy", true);
+}
+
+/* =======================
+   ALLOWED ORIGINS
+======================= */
+const allowedOrigins =
+  NODE_ENV === "production"
+    ? ["https://domanhhung.id.vn", "https://api.domanhhung.id.vn"]
+    : [
+        "http://localhost:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:3000",
+      ];
+
+const vnpayDomain = "https://sandbox.vnpayment.vn";
+
+/* =======================
+   CORS (CUSTOM)
+======================= */
 app.use((req, res, next) => {
   const origin = req.headers.origin;
 
-  if (allowedOrigin.includes(origin)) {
+  if (allowedOrigins.includes(origin)) {
     res.header("Access-Control-Allow-Origin", origin);
-  } else {
-    res.header("Access-Control-Allow-Origin", allowedOrigin[0]);
   }
+
   res.header(
     "Access-Control-Allow-Headers",
     "Origin, X-Requested-With, Content-Type, Accept, Authorization"
@@ -45,16 +65,11 @@ app.use((req, res, next) => {
   next();
 });
 
-// =======================
-// 2. Middleware bảo mật (ĐÃ SỬA LỖI CSP CÚ PHÁP VÀ CHẶN NGUỒN)
-// =======================
+/* =======================
+   HELMET + CSP
+======================= */
 app.use(
   helmet({
-    hsts: {
-      maxAge: 31536000,
-      includeSubDomains: true,
-      preload: true,
-    },
     frameguard: { action: "deny" },
     contentSecurityPolicy: {
       directives: {
@@ -62,69 +77,58 @@ app.use(
         scriptSrc: [
           "'self'",
           "'unsafe-inline'",
-          "https://trusted-cdn.com",
           vnpayDomain,
-          "https://static.cloudflareinsights.com", // <-- Thêm Cloudflare
+          "https://static.cloudflareinsights.com",
         ],
-        styleSrc: [
-          "'self'",
-          "'unsafe-inline'",
-          "https://trusted-cdn.com",
-          vnpayDomain,
-        ],
-        imgSrc: [
-          "'self'",
-          "data:",
-          "https://images.unsplash.com",
-          "https://trusted-storage.com",
-          vnpayDomain,
-        ],
+        styleSrc: ["'self'", "'unsafe-inline'", vnpayDomain],
+        imgSrc: ["'self'", "data:", "https://images.unsplash.com", vnpayDomain],
         connectSrc: [
           "'self'",
-          allowedOrigin[0],
-          "https://api.domanhhung.id.vn",
+          ...allowedOrigins,
           vnpayDomain,
-          "https://static.cloudflareinsights.com", // <-- Thêm Cloudflare
+          "https://static.cloudflareinsights.com",
         ],
         frameSrc: [vnpayDomain],
-        upgradeInsecureRequests: [],
       },
-      reportOnly: false,
     },
   })
 );
-app.use(mongoSanitize());
-app.use(xss());
+
+/* =======================
+   BODY + SECURITY
+======================= */
 app.use(express.json({ limit: "10kb" }));
 app.use(cookieParser());
+app.use(mongoSanitize());
+app.use(xss());
 
-// =======================
-// 3. Rate-limit
-// =======================
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 100,
-  message: {
-    success: false,
-    message: "Bạn đã gửi quá nhiều yêu cầu. Vui lòng thử lại sau 15 phút.",
-  },
-});
-app.use("/api", limiter);
+/* =======================
+   RATE LIMIT
+======================= */
+app.use(
+  "/api",
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 100,
+    message: {
+      success: false,
+      message: "Quá nhiều request, thử lại sau.",
+    },
+  })
+);
 
-// =======================
-// 3.5 WAF cơ bản (Mở rộng)
-// =======================
+/* =======================
+   LOGGING SETUP
+======================= */
 const logDir = path.join(__dirname, "logs");
-const fs = require("fs");
 if (!fs.existsSync(logDir)) fs.mkdirSync(logDir);
 
 const logger = winston.createLogger({
-  level: "info",
   format: winston.format.combine(
-    winston.format.timestamp({ format: "YYYY-MM-DD HH:mm:ss" }),
+    winston.format.timestamp(),
     winston.format.printf(
       (info) =>
-        `${info.timestamp} [${info.level.toUpperCase()}]: ${info.message}`
+        `${info.timestamp} [${info.level.toUpperCase()}] ${info.message}`
     )
   ),
   transports: [
@@ -139,85 +143,74 @@ const logger = winston.createLogger({
   ],
 });
 
+/* =======================
+   WAF BASIC
+======================= */
 app.use((req, res, next) => {
   const suspiciousPatterns = [
     "<script>",
     "DROP TABLE",
     "UNION SELECT",
     "1=1",
-    "alert(",
-    "SELECT * FROM",
-    "sleep(",
-    "file_get_contents(",
+    "../",
     "passwd",
-    "\\.\\./",
   ];
-  const bodyString = JSON.stringify(req.body || {});
-  const urlString = req.originalUrl;
-  const queryCheck = JSON.stringify(req.query || {});
 
-  const isSuspicious = suspiciousPatterns.some(
-    (pattern) =>
-      bodyString.includes(pattern) ||
-      urlString.includes(pattern) ||
-      queryCheck.includes(pattern)
-  );
+  const payload =
+    JSON.stringify(req.body) + JSON.stringify(req.query) + req.originalUrl;
 
-  if (isSuspicious) {
+  if (suspiciousPatterns.some((p) => payload.includes(p))) {
     const agent = useragent.parse(req.headers["user-agent"]);
     logger.warn(
-      `WAF chặn truy cập nghi ngờ từ IP ${
-        req.ip
-      }, Trình duyệt: ${agent.toString()}, URL: ${req.originalUrl}`
+      `WAF BLOCK | IP: ${req.ip} | UA: ${agent.toString()} | URL: ${
+        req.originalUrl
+      }`
     );
     return res.status(403).json({
       success: false,
-      message: "Yêu cầu của bạn bị hệ thống chặn do nghi ngờ tấn công.",
+      message: "Request bị chặn bởi hệ thống bảo mật.",
     });
   }
   next();
 });
 
-// =======================
-// 4. Logging
-// =======================
+/* =======================
+   HTTP LOG
+======================= */
 app.use(
   morgan("combined", {
-    stream: { write: (message) => logger.info(message.trim()) },
+    stream: { write: (msg) => logger.info(msg.trim()) },
   })
 );
 
-// =======================
-// 5. Routes
-// =======================
+/* =======================
+   ROUTES
+======================= */
 app.use("/api", router);
 
-// =======================
-// 6. Xử lý lỗi toàn cục
-// =======================
+/* =======================
+   GLOBAL ERROR
+======================= */
 app.use((err, req, res, next) => {
-  logger.error(`${err.message} - ${req.originalUrl}`);
-  console.error("❌ Lỗi hệ thống:", err);
+  logger.error(`${err.message} | ${req.originalUrl}`);
   res.status(500).json({
     success: false,
-    message: "Đã xảy ra lỗi hệ thống. Vui lòng thử lại sau.",
+    message: "Lỗi hệ thống",
   });
 });
 
-// =======================
-// 7. Kết nối DB + chạy server
-// =======================
-const PORT = process.env.PORT || 8080;
-
+/* =======================
+   START SERVER
+======================= */
 (async () => {
   try {
     await connectDB();
-    console.log("✅ Kết nối MongoDB thành công");
-    app.listen(PORT, () => {
-      console.log(`🚀 Server đang chạy tại cổng ${PORT} (HTTP/HTTPS)`);
-    });
-  } catch (error) {
-    logger.error(`❌ Lỗi kết nối MongoDB: ${error.message}`);
+    console.log("✅ MongoDB connected");
+    app.listen(PORT, () =>
+      console.log(`🚀 Server running on http://localhost:${PORT} (${NODE_ENV})`)
+    );
+  } catch (err) {
+    logger.error(err.message);
     process.exit(1);
   }
 })();
